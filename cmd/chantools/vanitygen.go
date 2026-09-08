@@ -23,6 +23,18 @@ var (
 	nodeKeyDerivationPath = "m/1017'/%d'/%d'/0/0"
 )
 
+const (
+	// vanityBatchSize is the number of candidate seeds each worker derives
+	// in lockstep. The win from sharing one modular inversion across the
+	// batch is essentially saturated at 32; larger batches only add memory
+	// traffic.
+	vanityBatchSize = 128
+
+	// vanityCountFlush is how many candidates a worker tests before folding
+	// its local counter into the global one.
+	vanityCountFlush = 1024
+)
+
 type vanityGenCommand struct {
 	Prefix  string
 	Threads uint8
@@ -101,15 +113,22 @@ func (c *vanityGenCommand) Execute(_ *cobra.Command, _ []string) error {
 		mtx         sync.Mutex
 		globalCount uint64
 		abort       = make(chan struct{})
+		abortOnce   sync.Once
 		start       = time.Now()
 	)
 
 	for range c.Threads {
 		go func() {
-			var (
-				entropy [16]byte
-				count   uint64
+			// Deriving the candidates in batches lets the batch
+			// share a single modular inversion for the expensive
+			// Jacobian to affine conversion of the public keys,
+			// instead of paying for one per candidate.
+			batch := fasthd.NewBatch(
+				vanityBatchSize, path, chainParams,
 			)
+			seeds := batch.Seeds()
+
+			var count uint64
 			for {
 				select {
 				case <-abort:
@@ -117,22 +136,29 @@ func (c *vanityGenCommand) Execute(_ *cobra.Command, _ []string) error {
 				default:
 				}
 
-				if _, err := rand.Read(entropy[:]); err != nil {
+				// Fill the whole batch with fresh entropy in a
+				// single read.
+				if _, err := rand.Read(seeds); err != nil {
 					log.Error(err)
 				}
-				rootKey, err := fasthd.NewFastDerivation(
-					entropy[:], chainParams,
-				)
-				if err != nil {
-					log.Error(err)
-				}
-				err = rootKey.ChildPath(path)
-				if err != nil {
-					log.Error(err)
-				}
-				pubKeyBytes := rootKey.PubKeyBytes()
 
-				if bytes.HasPrefix(pubKeyBytes, prefixBytes) {
+				batch.Derive()
+
+				for i := range batch.Len() {
+					pubKeyBytes := batch.PubKey(i)
+					if pubKeyBytes == nil {
+						continue
+					}
+					if !bytes.HasPrefix(
+						pubKeyBytes, prefixBytes,
+					) {
+
+						continue
+					}
+
+					var entropy [16]byte
+					copy(entropy[:], batch.Seed(i))
+
 					seed, err := aezeed.New(
 						aezeed.CipherSeedVersion,
 						&entropy, time.Now(),
@@ -149,17 +175,20 @@ func (c *vanityGenCommand) Execute(_ *cobra.Command, _ []string) error {
 						prefixBytes, pubKeyBytes,
 						mnemonic)
 
-					close(abort)
+					abortOnce.Do(func() {
+						close(abort)
+					})
+
 					return
 				}
 
-				if count > 0 && count%100 == 0 {
+				count += uint64(batch.Len())
+				if count >= vanityCountFlush {
 					mtx.Lock()
 					globalCount += count
-					count = 0
 					mtx.Unlock()
+					count = 0
 				}
-				count++
 			}
 		}()
 	}
